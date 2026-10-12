@@ -77,6 +77,9 @@ button {
   position: fixed;
   left: 0;
   right: 0;
+  box-sizing: border-box; /* widths set from JS include the padding */
+  min-width: min-content; /* a narrowed or shortened section never squeezes its content */
+  min-height: min-content;
   transition: opacity 0.25s, transform 0.25s;
 }
 .bar.hidden {
@@ -91,6 +94,9 @@ button {
   gap: 12px;
   padding: 16px 16px 24px;
   background: linear-gradient(var(--panel) 60%, transparent);
+  /* Fixed row height (plus the 16px + 24px padding, as .bar is border-box), so
+     shrinking buttons never shrinks the bar. */
+  min-height: calc(var(--touch) * var(--sy, 1) + 40px); /* --sy: vertical stretch, set by JS */
 }
 .topbar.hidden {
   transform: translateY(-16px);
@@ -100,6 +106,10 @@ button {
   bottom: 0;
   padding: 12px 16px 16px;
   background: linear-gradient(transparent, var(--panel) 30%);
+  /* Keep the two rows centered when the section is made taller. */
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
 }
 .controls.hidden {
   transform: translateY(16px);
@@ -108,10 +118,17 @@ button {
 .title {
   flex: 1;
   min-width: 0;
+  /* The title takes whatever space is left; it never decides how narrow the bar can
+     be, so the bar's minimum width is the same with or without a video loaded. */
+  contain: inline-size;
   font-size: 16px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Buttons keep their labels on one line, so a section's minimum width covers them. */
+.bar button {
+  white-space: nowrap;
 }
 
 .seek-row,
@@ -119,6 +136,9 @@ button {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+.button-row {
+  min-height: calc(var(--touch) * var(--sy, 1)); /* see .topbar */
 }
 .seek-row span {
   font-variant-numeric: tabular-nums;
@@ -424,10 +444,12 @@ input[type="range"]::-webkit-slider-thumb {
   top: 50%;
   left: 50%;
   right: auto;
+  justify-content: center; /* when widened, keep the buttons in the middle */
   display: flex;
   align-items: center;
   gap: 28px;
   transform: translate(-50%, -50%);
+  min-height: calc(104px * var(--sy, 1)); /* the play button's full size; see .topbar */
 }
 .center-controls:empty,
 body.idle #center-controls {
@@ -532,8 +554,9 @@ body.customizing #empty {
   content: "Bottom bar";
   top: -10px;
 }
+/* No extra padding here: the preview must be exactly the live section's size for the
+   overlap checks to hold once the layout is applied. */
 #customize-preview .center-controls {
-  padding: 22px 18px 14px;
   outline-offset: 0;
 }
 #customize-preview .center-controls::before {
@@ -541,9 +564,113 @@ body.customizing #empty {
   top: -10px;
 }
 
+/* Drag handles that resize the previewed areas; JS places them on an area's edge. */
+.resize-handle {
+  position: fixed;
+  z-index: 1; /* stay reachable above the toolbar and Save/Cancel panel */
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 18px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+.resize-handle[data-handle="scale"] {
+  cursor: nwse-resize;
+}
+.resize-handle.width-handle,
+.resize-handle.height-handle {
+  width: 36px;
+  padding: 0;
+  justify-content: center;
+  font-size: 18px;
+  cursor: ew-resize;
+}
+.resize-handle.height-handle {
+  cursor: ns-resize;
+}
+.resize-handle.dragging {
+  transform: translate(-50%, -50%) scale(1.1);
+}
+.resize-handle.hidden {
+  display: none;
+}
+.resize-handle.button-handle {
+  height: 30px;
+  padding: 0 10px;
+  background: #f2a33a;
+  color: #1b1b1f;
+  font-size: 13px;
+  cursor: nwse-resize;
+}
+.resize-handle.button-handle.width-handle,
+.resize-handle.button-handle.height-handle {
+  width: 30px;
+  padding: 0;
+  font-size: 16px;
+  cursor: ew-resize;
+}
+.resize-handle.button-handle.height-handle {
+  cursor: ns-resize;
+}
+
+/* Buttons in the layout preview can be tapped to select them for resizing. */
+#customize-preview button {
+  cursor: pointer;
+}
+
+/* Sections in the preview can be dragged to move them. */
+#customize-preview .bar {
+  cursor: move;
+  touch-action: none;
+}
+#customize-preview .bar.active-section {
+  outline-style: solid;
+  outline-width: 3px;
+}
+#customize-preview .bar.moving {
+  opacity: 0.85;
+}
+
+/* Snap points shown while moving a section. */
+#snap-points.hidden {
+  display: none;
+}
+.snap-dot {
+  position: fixed;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  background: rgba(79, 140, 255, 0.25);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.snap-dot.on {
+  width: 22px;
+  height: 22px;
+  background: var(--accent);
+  box-shadow: 0 0 0 6px rgba(79, 140, 255, 0.3);
+}
+#customize-preview button.selected-btn {
+  outline: 3px solid #f2a33a;
+  outline-offset: 3px;
+}
+
 /* Toolbar at the top of the layout editor (draggable like the panel). */
 .customize-panel.customize-toolbar {
-  top: 120px;
+  top: 140px;
   display: flex;
   align-items: center;
   gap: 14px;

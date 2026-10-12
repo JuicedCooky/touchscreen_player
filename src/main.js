@@ -289,13 +289,29 @@ const DEFAULTS = {
   ...Object.fromEntries(SETTINGS.map((s) => [s.key, s.default])),
   tapZones: DEFAULT_TAP_ZONES,
   controlsLayout: "bar", // "bar": play/skip buttons in the bottom bar; "center": large, mid-screen
+  areaScale: { top: 1, bottom: 1, center: 1 }, // size multipliers for the on-screen areas
+  // Per-button size multipliers within each area, keyed by button id; a missing
+  // entry means 100%. Applied on top of the area's scale.
+  buttonScale: { top: {}, bottom: {}, center: {} },
+  // Where each section sits; see placeSection(). fx/fy: 0 = left/top edge, 0.5 = centered,
+  // 1 = right/bottom edge. w / h: fraction of the window width / height, or null to fit
+  // the content.
+  sections: {
+    top: { fx: 0.5, fy: 0, w: 1, h: null },
+    bottom: { fx: 0.5, fy: 1, w: 1, h: null },
+    center: { fx: 0.5, fy: 0.5, w: null, h: null },
+  },
 };
-// How to apply settings that aren't rows in the General tab.
-const EXTRA_APPLY = { controlsLayout: (v) => applyControlsLayout(v) };
+// How to apply settings that aren't rows in the General tab. Button sizes and section
+// placement have no entry: Confirm re-applies them after everything else (applySections).
+const EXTRA_APPLY = {
+  controlsLayout: (v) => applyControlsLayout(v),
+  areaScale: (v) => applyAreaScale(v),
+};
 // Which settings each tab's "Reset this tab" resets.
 const TAB_KEYS = {
   general: SETTINGS.map((s) => s.key),
-  customize: ["tapZones", "controlsLayout"],
+  customize: ["tapZones", "controlsLayout", "areaScale", "buttonScale", "sections"],
 };
 
 const clone = (obj) => structuredClone(obj);
@@ -307,6 +323,28 @@ try {
 } catch {}
 if (!Array.isArray(settings.tapZones) || settings.tapZones.length !== 2) settings.tapZones = DEFAULT_TAP_ZONES;
 if (!["bar", "center"].includes(settings.controlsLayout)) settings.controlsLayout = DEFAULTS.controlsLayout;
+settings.areaScale = Object.fromEntries(
+  Object.entries(DEFAULTS.areaScale).map(([k, d]) => [k, Number(settings.areaScale?.[k]) || d]),
+);
+settings.sections = Object.fromEntries(
+  Object.entries(DEFAULTS.sections).map(([area, d]) => {
+    const s = settings.sections?.[area] ?? {};
+    const frac = (v, fallback) => (typeof v === "number" && v >= 0 && v <= 1 ? v : fallback);
+    const size = (v, fallback) => (v === null || (typeof v === "number" && v > 0 && v <= 1) ? v : fallback);
+    return [area, { fx: frac(s.fx, d.fx), fy: frac(s.fy, d.fy), w: size(s.w, d.w), h: size(s.h, d.h) }];
+  }),
+);
+// Button sizes are { w, h }; older saves stored a single number for both.
+settings.buttonScale = Object.fromEntries(
+  Object.keys(DEFAULTS.buttonScale).map((area) => [
+    area,
+    Object.fromEntries(
+      Object.entries(settings.buttonScale?.[area] ?? {})
+        .map(([id, s]) => [id, typeof s === "number" ? { w: s, h: s } : { w: Number(s?.w) || 1, h: Number(s?.h) || 1 }])
+        .filter(([, s]) => s.w > 0 && s.h > 0 && !(s.w === 1 && s.h === 1)),
+    ),
+  ]),
+);
 
 function saveSettings() {
   try {
@@ -325,7 +363,14 @@ let activeTab = "general";
 function renderSettings() {
   renderGeneralTab();
   const [l, r] = draft.tapZones;
-  $("layout-value").textContent = `Playback buttons: ${draft.controlsLayout === "center" ? "Centered" : "In bottom bar"}`;
+  const { top, bottom, center } = draft.areaScale;
+  const pct = (s) => `${Math.round(s * 100)}%`;
+  const resizedButtons = Object.values(draft.buttonScale).reduce((n, area) => n + Object.keys(area).length, 0);
+  $("layout-value").textContent =
+    `Playback buttons: ${draft.controlsLayout === "center" ? "Centered" : "In bottom bar"}` +
+    (same(draft.areaScale, DEFAULTS.areaScale) ? "" : ` · Sizes: top ${pct(top)}, bottom ${pct(bottom)}, playback ${pct(center)}`) +
+    (resizedButtons ? ` · ${resizedButtons} button${resizedButtons === 1 ? "" : "s"} resized` : "") +
+    (same(draft.sections, DEFAULTS.sections) ? "" : " · Sections moved or resized");
   $("zones-value").textContent =`Current: ${[l, r - l, 1 - r].map((f) => Math.round(f * 100)).join("% / ")}%`;
 
   const allSame = (a, b, keys = Object.keys(DEFAULTS)) => keys.every((k) => same(a[k], b[k]));
@@ -400,6 +445,8 @@ $("settings-confirm").onclick = () => {
     apply?.(settings[key]);
   }
   Object.assign(settings, clone(draft));
+  // Button sizes and section positions depend on everything above, so apply them last.
+  applySections(settings.sections, settings.buttonScale);
   saveSettings();
   closeModals();
 };
@@ -483,52 +530,522 @@ function applyControlsLayout(layout) {
   else els.controls.querySelector(".button-row").prepend(...playbackButtons());
 }
 
-// ---------- layout customizer ----------
-// Shows non-interactive copies of the live bars in place. The toolbar's layout toggle
-// is previewed by temporarily applying it to the (hidden) real controls and re-cloning;
-// closing the editor restores the saved layout. Save puts the choice in the settings draft.
+// ---------- sections: size, width and position ----------
+// The top bar, bottom bar and centered playback group are "sections". Each is scaled
+// with CSS `zoom`, which enlarges everything inside it (buttons, text, padding). Its
+// width and position are applied as percentages of the window, which zoom doesn't affect.
 
-let layoutChoice = DEFAULTS.controlsLayout;
+const AREAS = {
+  top: () => els.topbar,
+  bottom: () => els.controls,
+  center: () => els.centerControls,
+};
+const MIN_SCALE = 0.5;
+const MAX_SCALE = 1.75;
 
-function renderLayoutPreview() {
-  applyControlsLayout(layoutChoice);
-  const preview = [els.topbar, els.controls, els.centerControls].map((bar) => {
-    const copy = bar.cloneNode(true);
-    copy.removeAttribute("id");
-    copy.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
-    copy.classList.remove("hidden");
-    copy.inert = true;
-    return copy;
-  });
-  $("customize-preview").replaceChildren(...preview);
-  els.customize.querySelectorAll("[data-layout]").forEach((btn) => {
-    btn.classList.toggle("selected", btn.dataset.layout === layoutChoice);
+function applyAreaScale(scale) {
+  for (const [key, el] of Object.entries(AREAS)) el().style.zoom = scale[key];
+}
+
+// Every resizable button carries its id in data-btn too, so preview copies (whose ids
+// are stripped) can still be matched to it.
+Object.values(AREAS).forEach((el) => el().querySelectorAll("button[id]").forEach((b) => (b.dataset.btn = b.id)));
+playbackButtons().forEach((b) => (b.dataset.btn = b.id));
+
+// Button sizes. A button's width follows its section's width and its height follows the
+// section's height, relative to the section's default size (the section's "stretch").
+// On top of that, each button has its own width and height multipliers
+// (buttonScale[area][id] = { w, h }; missing means 1). A button's text and padding scale
+// by the smaller of its two factors (via `zoom`), and its box gets an explicit width and
+// height for the rest.
+const MIN_BUTTON_SCALE = 0.5;
+const MAX_BUTTON_SCALE = 4; // in practice limited by the section it has to fit in
+const MIN_STRETCH = 0.5; // a section can't be stretched below half its default size
+
+const ownSize = (buttonScale, area, id) => buttonScale[area]?.[id] ?? { w: 1, h: 1 };
+
+function sizeButtons(el, area, buttonScale, sx, sy) {
+  const btns = [...el.querySelectorAll("button[data-btn]")];
+  btns.forEach((b) => Object.assign(b.style, { zoom: "", width: "", height: "", minWidth: "" }));
+  el.style.setProperty("--sy", sy); // row min-heights follow the stretch (see styles.css)
+  const sectionZoom = Number(el.style.zoom) || 1;
+  const natural = btns.map((b) => b.getBoundingClientRect());
+  btns.forEach((b, i) => {
+    const own = ownSize(buttonScale, area, b.dataset.btn);
+    const wf = sx * own.w;
+    const hf = sy * own.h;
+    const z = Math.min(wf, hf);
+    // Explicit lengths are multiplied by the section's and the button's zoom, so divide
+    // those back out to get the intended on-screen size.
+    Object.assign(b.style, {
+      zoom: z,
+      minWidth: "0",
+      width: `${(natural[i].width * wf) / (sectionZoom * z)}px`,
+      height: `${(natural[i].height * hf) / (sectionZoom * z)}px`,
+    });
   });
 }
 
+const setSectionSize = (el, size) => {
+  el.style.width = size.w == null ? "" : `${size.w * 100}%`;
+  el.style.height = size.h == null ? "" : `${size.h * 100}%`;
+};
+
+// Placement. `fx`/`fy` position a section within the free space on each axis
+// (0 = left/top edge, 0.5 = centered, 1 = right/bottom edge), so a section at an edge,
+// corner or the center stays there when its size or the window size changes. `w` / `h`
+// are the width / height as fractions of the window's, or null to fit the content.
+function placeSection(el, area, pos, buttonScale) {
+  Object.assign(el.style, { right: "auto", bottom: "auto", transform: "none", left: "0", top: "0" });
+  // Reference size: the section at its default size with plain buttons.
+  setSectionSize(el, DEFAULTS.sections[area]);
+  sizeButtons(el, area, {}, 1, 1);
+  const ref = el.getBoundingClientRect();
+  if (!ref.width) return; // not displayed (e.g. empty playback group); placed when shown
+  const sx = pos.w == null ? 1 : Math.max(MIN_STRETCH, (pos.w * innerWidth) / ref.width);
+  const sy = pos.h == null ? 1 : Math.max(MIN_STRETCH, (pos.h * innerHeight) / ref.height);
+  sizeButtons(el, area, buttonScale, sx, sy);
+  setSectionSize(el, pos);
+  const r = el.getBoundingClientRect();
+  el.style.left = `${((pos.fx * Math.max(0, innerWidth - r.width)) / innerWidth) * 100}%`;
+  el.style.top = `${((pos.fy * Math.max(0, innerHeight - r.height)) / innerHeight) * 100}%`;
+}
+
+function applySections(sections, buttonScale, root = null) {
+  for (const [area, el] of Object.entries(AREAS)) placeSection(root?.[area] ?? el(), area, sections[area], buttonScale);
+}
+
+// ---------- layout customizer ----------
+// Shows copies of the live sections in place. The toolbar's layout toggle is previewed by
+// temporarily applying it to the (hidden) real controls and re-cloning; closing the
+// editor restores the saved layout.
+//   - Drag a section to move it. It snaps to the screen's corners, edge midpoints and
+//     center, and can't be moved onto another section.
+//   - Tap a section to show its handles: ⤡ scales it, ↔ on either side changes its width.
+//   - Tap a button to select it and resize just that button.
+// All of it changes only the preview copies until Save puts it in the settings draft.
+
+const SNAP_PX = 36; // how close a section must get to a snap point to snap
+const TAP_SLOP_PREVIEW = 8; // movement before a press on a section becomes a move
+
+let layoutChoice = DEFAULTS.controlsLayout;
+let scaleChoice = clone(DEFAULTS.areaScale);
+let buttonChoice = clone(DEFAULTS.buttonScale);
+let sectionChoice = clone(DEFAULTS.sections);
+let activeArea = null; // section whose handles are shown
+let selectedButton = null; // { area, id } of the button being resized
+let previewEls = {}; // area key -> its preview copy
+
+function renderLayoutPreview() {
+  applyControlsLayout(layoutChoice);
+  previewEls = {};
+  for (const [key, el] of Object.entries(AREAS)) {
+    const copy = el().cloneNode(true);
+    copy.removeAttribute("id");
+    copy.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+    // Copies have no handlers, but keep sliders from being dragged and buttons from
+    // being tabbed to as if they worked.
+    copy.querySelectorAll("input").forEach((n) => (n.inert = true));
+    copy.querySelectorAll("button").forEach((n) => (n.tabIndex = -1));
+    copy.classList.remove("hidden");
+    copy.dataset.area = key;
+    copy.style.zoom = scaleChoice[key];
+    previewEls[key] = copy;
+  }
+  $("customize-preview").replaceChildren(...Object.values(previewEls));
+  applySections(sectionChoice, buttonChoice, previewEls); // after insertion, so sizes can be measured
+  els.customize.querySelectorAll("[data-layout]").forEach((btn) => {
+    btn.classList.toggle("selected", btn.dataset.layout === layoutChoice);
+  });
+  positionHandles();
+}
+
+const previewButton = (sel) => sel && previewEls[sel.area]?.querySelector(`button[data-btn="${sel.id}"]`);
+const shownRect = (el) => {
+  const r = el?.getBoundingClientRect();
+  return r && r.width > 0 && r.height > 0 ? r : null;
+};
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const intersects = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+
+function overlapsOthers(area, rect) {
+  return Object.entries(previewEls).some(([key, el]) => {
+    if (key === area) return false;
+    const other = shownRect(el);
+    return other && intersects(rect, other);
+  });
+}
+
+// ----- handles -----
+
+const handleEl = (name) => els.customize.querySelector(`.resize-handle[data-handle="${name}"]`);
+const scaleHandle = handleEl("scale");
+const leftHandle = handleEl("left");
+const rightHandle = handleEl("right");
+const topHandle = handleEl("top");
+const bottomHandle = handleEl("bottom");
+const buttonHandle = handleEl("button");
+const buttonWidthHandle = handleEl("button-w");
+const buttonHeightHandle = handleEl("button-h");
+const ALL_HANDLES = [scaleHandle, leftHandle, rightHandle, topHandle, bottomHandle, buttonHandle, buttonWidthHandle, buttonHeightHandle];
+
+// Handles sit on a section's edges but are kept inside the window so they stay usable
+// when the section is against a screen edge.
+function putHandle(handle, x, y) {
+  handle.classList.remove("hidden");
+  handle.style.left = `${clamp(x, 28, innerWidth - 28)}px`;
+  handle.style.top = `${clamp(y, 20, innerHeight - 20)}px`;
+}
+
+function positionHandles() {
+  els.customize.querySelectorAll(".selected-btn, .active-section").forEach((n) => {
+    n.classList.remove("selected-btn", "active-section");
+  });
+  ALL_HANDLES.forEach((h) => h.classList.add("hidden"));
+
+  const rect = activeArea && shownRect(previewEls[activeArea]);
+  if (rect) {
+    previewEls[activeArea].classList.add("active-section");
+    putHandle(scaleHandle, rect.right, rect.bottom);
+    scaleHandle.textContent = `⤡ ${Math.round(scaleChoice[activeArea] * 100)}%`;
+    putHandle(leftHandle, rect.left, rect.top + rect.height / 2);
+    putHandle(rightHandle, rect.right, rect.top + rect.height / 2);
+    putHandle(topHandle, rect.left + rect.width / 2, rect.top);
+    putHandle(bottomHandle, rect.left + rect.width / 2, rect.bottom);
+  }
+
+  const btn = previewButton(selectedButton);
+  if (btn) {
+    btn.classList.add("selected-btn");
+    const r = btn.getBoundingClientRect();
+    const own = ownSize(buttonChoice, selectedButton.area, selectedButton.id);
+    const pct = (f) => Math.round(f * 100);
+    putHandle(buttonHandle, r.right, r.bottom);
+    buttonHandle.textContent = own.w === own.h ? `⤡ ${pct(own.w)}%` : `⤡ ${pct(own.w)}×${pct(own.h)}%`;
+    putHandle(buttonWidthHandle, r.right, r.top + r.height / 2);
+    putHandle(buttonHeightHandle, r.left + r.width / 2, r.bottom);
+  }
+}
+
+// Wires a handle: `begin` returns drag state (or null to ignore), `move` gets it plus the
+// pointer position.
+function dragHandle(handle, begin, move) {
+  let state = null;
+  handle.addEventListener("pointerdown", (e) => {
+    state = begin(e);
+    if (!state) return;
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("dragging");
+  });
+  handle.addEventListener("pointermove", (e) => {
+    if (state) move(state, e.clientX, e.clientY);
+  });
+  const stop = () => {
+    state = null;
+    handle.classList.remove("dragging");
+  };
+  handle.addEventListener("pointerup", stop);
+  handle.addEventListener("pointercancel", stop);
+}
+
+// Distance of (x, y) from a rect's center relative to the starting distance: dragging
+// a corner handle outward grows, inward shrinks.
+const centerRatio = (s, x, y) => Math.hypot(x - s.cx, y - s.cy) / Math.hypot(s.x - s.cx, s.y - s.cy);
+const centerOf = (r) => ({ cx: r.left + r.width / 2, cy: r.top + r.height / 2 });
+
+// ⤡ on the active section: scale it, but only as far as it fits without overlapping
+// another section.
+dragHandle(
+  scaleHandle,
+  (e) => {
+    const r = activeArea && shownRect(previewEls[activeArea]);
+    return r && { area: activeArea, x: e.clientX, y: e.clientY, ...centerOf(r), scale: scaleChoice[activeArea] };
+  },
+  (s, x, y) => {
+    const el = previewEls[s.area];
+    const prev = scaleChoice[s.area];
+    const target = Math.round(clamp(s.scale * centerRatio(s, x, y), MIN_SCALE, MAX_SCALE) * 20) / 20; // 5% steps
+    const fits = (scale) => {
+      el.style.zoom = scale;
+      placeSection(el, s.area, sectionChoice[s.area], buttonChoice);
+      return !overlapsOthers(s.area, el.getBoundingClientRect());
+    };
+    // Step from the requested size back toward the current one until it fits.
+    const step = target > prev ? -0.05 : 0.05;
+    let scale = target;
+    while (Math.abs(scale - prev) > 0.001 && !fits(scale)) scale = Math.round((scale + step) * 20) / 20;
+    if (Math.abs(scale - prev) <= 0.001) fits(prev);
+    scaleChoice[s.area] = scale;
+    positionHandles();
+  },
+);
+
+// ↔ on the left/right edges and ↕ on the top/bottom edges: change the width or height,
+// keeping the opposite edge where it is. The section's buttons stretch along with it.
+// A section can't be smaller than MIN_STRETCH of its default size or than its content,
+// bigger than the window, or overlap another section.
+const AXES = {
+  x: { size: "w", frac: "fx", start: "left", end: "right", extent: "width", view: () => innerWidth },
+  y: { size: "h", frac: "fy", start: "top", end: "bottom", extent: "height", view: () => innerHeight },
+};
+
+function dragSize(handle, axis, side) {
+  const a = AXES[axis];
+  const pointer = (e) => (axis === "x" ? e.clientX : e.clientY);
+  dragHandle(
+    handle,
+    (e) => {
+      const r = activeArea && shownRect(previewEls[activeArea]);
+      return r && { area: activeArea, p: pointer(e), lo: r[a.start], hi: r[a.end] };
+    },
+    (s, x, y) => {
+      const el = previewEls[s.area];
+      const prev = { ...sectionChoice[s.area] };
+      const view = a.view();
+      const d = (axis === "x" ? x : y) - s.p;
+      const lo = side === a.start ? clamp(s.lo + d, 0, s.hi) : s.lo;
+      const hi = side === a.end ? clamp(s.hi + d, s.lo, view) : s.hi;
+      // Apply the requested size, then read back the real one (content may need more).
+      const pos = { ...prev, [a.size]: (hi - lo) / view };
+      placeSection(el, s.area, pos, buttonChoice);
+      const size = el.getBoundingClientRect()[a.extent];
+      const newLo = side === a.start ? Math.max(0, hi - size) : lo;
+      const free = view - size;
+      pos[a.size] = Math.min(1, size / view);
+      pos[a.frac] = free > 0 ? clamp(newLo / free, 0, 1) : 0.5;
+      placeSection(el, s.area, pos, buttonChoice);
+      if (overlapsOthers(s.area, el.getBoundingClientRect())) placeSection(el, s.area, prev, buttonChoice);
+      else sectionChoice[s.area] = pos;
+      positionHandles();
+    },
+  );
+}
+dragSize(leftHandle, "x", "left");
+dragSize(rightHandle, "x", "right");
+dragSize(topHandle, "y", "top");
+dragSize(bottomHandle, "y", "bottom");
+
+// ⤡ / ↔ / ↕ on the selected button: change its own size (both ways, width only or height
+// only). A change only sticks if the button still fits: the section keeps exactly the
+// same outline. Otherwise it backs off, 5% at a time, toward the last size that fit.
+const round5 = (v) => Math.round(v * 20) / 20;
+const sameRect = (a, b) => ["left", "top", "width", "height"].every((k) => Math.abs(a[k] - b[k]) < 1);
+
+function setOwnSize(area, id, own) {
+  const sizes = buttonChoice[area];
+  if (own.w === 1 && own.h === 1) delete sizes[id];
+  else sizes[id] = { ...own };
+}
+
+function dragButton(handle, mode) {
+  dragHandle(
+    handle,
+    (e) => {
+      const btn = previewButton(selectedButton);
+      if (!btn) return null;
+      const { area, id } = selectedButton;
+      const el = previewEls[area];
+      // A content-fit section would just grow or shrink around the button, so fix its
+      // current size first; that gives the button a container to fit in.
+      const pos = sectionChoice[area];
+      const sr = el.getBoundingClientRect();
+      if (pos.w == null) pos.w = sr.width / innerWidth;
+      if (pos.h == null) pos.h = sr.height / innerHeight;
+      placeSection(el, area, pos, buttonChoice);
+      const r = btn.getBoundingClientRect();
+      return { area, id, x: e.clientX, y: e.clientY, ...centerOf(r), w: r.width, h: r.height, section: el.getBoundingClientRect() };
+    },
+    (s, x, y) => {
+      const el = previewEls[s.area];
+      const prev = { ...ownSize(buttonChoice, s.area, s.id) };
+      const start = s.own ?? (s.own = prev);
+      // Width grows toward the handle; height grows both ways (rows center their buttons).
+      const rw = mode === "both" ? centerRatio(s, x, y) : mode === "w" ? (s.w + x - s.x) / s.w : 1;
+      const rh = mode === "both" ? centerRatio(s, x, y) : mode === "h" ? (s.h + 2 * (y - s.y)) / s.h : 1;
+      const target = {
+        w: round5(clamp(start.w * rw, MIN_BUTTON_SCALE, MAX_BUTTON_SCALE)),
+        h: round5(clamp(start.h * rh, MIN_BUTTON_SCALE, MAX_BUTTON_SCALE)),
+      };
+      // Fits = the section kept its outline AND no button sticks out of it (a section with
+      // a fixed size doesn't grow, its content would just overflow).
+      const fits = (own) => {
+        setOwnSize(s.area, s.id, own);
+        placeSection(el, s.area, sectionChoice[s.area], buttonChoice);
+        const sr = el.getBoundingClientRect();
+        const inside = [...el.querySelectorAll("button[data-btn]")].every((b) => {
+          const r = b.getBoundingClientRect();
+          return r.left >= sr.left - 1 && r.top >= sr.top - 1 && r.right <= sr.right + 1 && r.bottom <= sr.bottom + 1;
+        });
+        return inside && sameRect(sr, s.section);
+      };
+      let own = target;
+      while (!fits(own)) {
+        if (own.w === prev.w && own.h === prev.h) break;
+        own = {
+          w: own.w === prev.w ? own.w : round5(own.w + (prev.w > own.w ? 0.05 : -0.05)),
+          h: own.h === prev.h ? own.h : round5(own.h + (prev.h > own.h ? 0.05 : -0.05)),
+        };
+      }
+      positionHandles();
+    },
+  );
+}
+dragButton(buttonHandle, "both");
+dragButton(buttonWidthHandle, "w");
+dragButton(buttonHeightHandle, "h");
+
+// ----- moving sections and snapping -----
+
+// The 9 snap points: corners, edge midpoints and center, as free-space fractions.
+const SNAP_ANCHORS = [0, 0.5, 1].flatMap((ax) => [0, 0.5, 1].map((ay) => ({ ax, ay })));
+const snapDots = SNAP_ANCHORS.map(() => {
+  const dot = document.createElement("div");
+  dot.className = "snap-dot";
+  $("snap-points").append(dot);
+  return dot;
+});
+
+// A section snapped to anchor (ax, ay) has its own matching point (e.g. its top-right
+// corner, or its center) on the screen's, so that's where each dot is drawn.
+function showSnapPoints(show, active = null) {
+  $("snap-points").classList.toggle("hidden", !show);
+  SNAP_ANCHORS.forEach(({ ax, ay }, i) => {
+    snapDots[i].style.left = `${clamp(ax * innerWidth, 10, innerWidth - 10)}px`;
+    snapDots[i].style.top = `${clamp(ay * innerHeight, 10, innerHeight - 10)}px`;
+    snapDots[i].classList.toggle("on", !!active && active.ax === ax && active.ay === ay);
+  });
+}
+
+// Moves a section toward (left, top) in window pixels: snaps if near a snap point; if
+// the spot overlaps another section, slides along just one axis, or stays put.
+function moveSection(area, w, h, left, top) {
+  const freeW = Math.max(0, innerWidth - w);
+  const freeH = Math.max(0, innerHeight - h);
+  left = clamp(left, 0, freeW);
+  top = clamp(top, 0, freeH);
+
+  let snap = null;
+  for (const a of SNAP_ANCHORS) {
+    const d = Math.hypot(left - a.ax * freeW, top - a.ay * freeH);
+    if (d < SNAP_PX && (!snap || d < snap.d)) snap = { ...a, d };
+  }
+
+  const cur = previewEls[area].getBoundingClientRect();
+  const candidates = [
+    ...(snap ? [{ left: snap.ax * freeW, top: snap.ay * freeH, snap }] : []),
+    { left, top },
+    { left, top: cur.top },
+    { left: cur.left, top },
+  ];
+  const spot = candidates.find((c) => !overlapsOthers(area, { left: c.left, top: c.top, right: c.left + w, bottom: c.top + h }));
+  showSnapPoints(true, spot?.snap);
+  if (!spot) return;
+
+  const pos = sectionChoice[area];
+  pos.fx = spot.snap ? spot.snap.ax : freeW > 0 ? spot.left / freeW : 0.5;
+  pos.fy = spot.snap ? spot.snap.ay : freeH > 0 ? spot.top / freeH : 0.5;
+  placeSection(previewEls[area], area, pos, buttonChoice);
+  positionHandles();
+}
+
+// A press on a section either moves it (once the pointer travels a little) or, if it's
+// just a tap, makes it the active section and selects the tapped button, if any.
+{
+  let press = null;
+  const preview = $("customize-preview");
+  preview.addEventListener("pointerdown", (e) => {
+    const area = Object.keys(previewEls).find((k) => previewEls[k].contains(e.target));
+    if (!area) return;
+    const r = previewEls[area].getBoundingClientRect();
+    press = { area, id: e.pointerId, x: e.clientX, y: e.clientY, left: r.left, top: r.top, w: r.width, h: r.height, target: e.target, moved: false };
+    previewEls[area].setPointerCapture(e.pointerId);
+  });
+  preview.addEventListener("pointermove", (e) => {
+    if (!press || e.pointerId !== press.id) return;
+    const dx = e.clientX - press.x;
+    const dy = e.clientY - press.y;
+    if (!press.moved && Math.hypot(dx, dy) < TAP_SLOP_PREVIEW) return;
+    if (!press.moved) {
+      press.moved = true;
+      activeArea = press.area;
+      previewEls[press.area].classList.add("moving");
+    }
+    moveSection(press.area, press.w, press.h, press.left + dx, press.top + dy);
+  });
+  const end = (e) => {
+    if (!press || e.pointerId !== press.id) return;
+    previewEls[press.area].classList.remove("moving");
+    if (!press.moved) {
+      const btn = press.target.closest("button[data-btn]");
+      activeArea = press.area;
+      selectedButton = btn ? { area: press.area, id: btn.dataset.btn } : null;
+    }
+    press = null;
+    showSnapPoints(false);
+    positionHandles();
+  };
+  preview.addEventListener("pointerup", end);
+  preview.addEventListener("pointercancel", end);
+}
+
+// Tapping the empty, dimmed background deselects everything.
+els.customize.addEventListener("pointerdown", (e) => {
+  if (e.target !== els.customize) return;
+  activeArea = null;
+  selectedButton = null;
+  positionHandles();
+});
+
+window.addEventListener("resize", () => {
+  applySections(settings.sections, settings.buttonScale);
+  if (!els.customize.classList.contains("hidden")) {
+    applySections(sectionChoice, buttonChoice, previewEls);
+    positionHandles();
+  }
+});
+
 function openCustomize() {
   layoutChoice = draft.controlsLayout;
-  renderLayoutPreview();
+  scaleChoice = clone(draft.areaScale);
+  buttonChoice = clone(draft.buttonScale);
+  sectionChoice = clone(draft.sections);
+  activeArea = null;
+  selectedButton = null;
   showEditor(els.customize);
+  renderLayoutPreview(); // after showing, so the preview can be measured
 }
 
 function closeCustomize() {
   applyControlsLayout(settings.controlsLayout);
   $("customize-preview").replaceChildren();
   closeEditor();
+  applySections(settings.sections, settings.buttonScale); // the real sections are measurable again
 }
 
 els.customize.querySelectorAll("[data-layout]").forEach((btn) => {
   btn.onclick = () => {
     layoutChoice = btn.dataset.layout;
+    selectedButton = null; // its button may have moved to another section
     renderLayoutPreview();
   };
 });
 
 $("open-customize").onclick = openCustomize;
+$("customize-reset").onclick = () => {
+  layoutChoice = DEFAULTS.controlsLayout;
+  scaleChoice = clone(DEFAULTS.areaScale);
+  buttonChoice = clone(DEFAULTS.buttonScale);
+  sectionChoice = clone(DEFAULTS.sections);
+  activeArea = null;
+  selectedButton = null;
+  renderLayoutPreview();
+};
 $("customize-cancel").onclick = closeCustomize;
 $("customize-save").onclick = () => {
   draft.controlsLayout = layoutChoice;
+  draft.areaScale = clone(scaleChoice);
+  draft.buttonScale = clone(buttonChoice);
+  draft.sections = clone(sectionChoice);
   closeCustomize();
   renderSettings();
 };
@@ -743,6 +1260,7 @@ function onProperty({ name, data }) {
     case "idle-active":
       state.idle = data;
       document.body.classList.toggle("idle", data);
+      applySections(settings.sections, settings.buttonScale); // the playback group was just shown or hidden
       els.empty.classList.toggle("hidden", !data);
       els.tracksBtn.disabled = data;
       if (data) els.tracksPanel.classList.add("hidden");
@@ -756,6 +1274,8 @@ async function start() {
   paintRange(els.volume);
   updateSkipLabels();
   applyControlsLayout(settings.controlsLayout);
+  applyAreaScale(settings.areaScale);
+  applySections(settings.sections, settings.buttonScale);
   try {
     // Listen first so the initial property values emitted during init aren't missed.
     await observeProperties(OBSERVED_PROPERTIES, onProperty);
