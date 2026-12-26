@@ -5,6 +5,11 @@ A simple touch-friendly video player for Windows, built with [Tauri 2](https://v
 
 mpv renders directly into the native window; the webview is transparent and draws the controls on top.
 
+[![Demo: touch gestures, track picker and layout editor](docs/demo.webp)](docs/demo.mp4)
+
+*Click the preview for the full-quality video. White circles mark touches. Footage: [Sintel](https://durian.blender.org/),
+© Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).*
+
 ## Setup
 
 Prerequisites: Rust, Node.js, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) (WebView2, MSVC build tools).

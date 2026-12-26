@@ -452,8 +452,20 @@ input[type="range"]::-webkit-slider-thumb {
   min-height: calc(104px * var(--sy, 1)); /* the play button's full size; see .topbar */
 }
 .center-controls:empty,
-body.idle #center-controls {
+body.idle #center-controls:not(.keep-visible) {
   display: none;
+}
+
+/* Sections the user created by dropping a button outside every section. */
+.custom-section {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px;
+  border-radius: 16px;
+  background: var(--panel);
+  min-height: calc(var(--touch) * var(--sy, 1));
 }
 .center-controls.hidden {
   transform: translate(-50%, -50%) scale(0.9);
@@ -524,6 +536,7 @@ body.idle #center-controls {
 body.customizing #topbar,
 body.customizing #controls,
 body.customizing #center-controls,
+body.customizing > .custom-section, /* the live ones, not their preview copies */
 body.customizing #empty {
   display: none;
 }
@@ -586,9 +599,6 @@ body.customizing #empty {
   touch-action: none;
   user-select: none;
 }
-.resize-handle[data-handle="scale"] {
-  cursor: nwse-resize;
-}
 .resize-handle.width-handle,
 .resize-handle.height-handle {
   width: 36px;
@@ -643,6 +653,40 @@ body.customizing #empty {
   opacity: 0.85;
 }
 
+#customize-preview .custom-section {
+  outline-offset: 0;
+}
+#customize-preview .custom-section::before {
+  content: "Section";
+  top: -10px;
+}
+/* The section a lifted button would be dropped into. */
+#customize-preview .bar.drop-target {
+  outline: 3px solid #f2a33a;
+}
+
+/* A button lifted out of its section, following the pointer. */
+.drag-ghost {
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 12px;
+  background: rgba(40, 40, 46, 0.95);
+  color: var(--fg);
+  font-size: 17px;
+  white-space: nowrap;
+  outline: 3px solid #f2a33a;
+  opacity: 0.9;
+  pointer-events: none;
+}
+/* Over empty space: dropping here makes a new section around the button. */
+.drag-ghost.new-section {
+  outline-style: dashed;
+  outline-offset: 8px;
+}
+
 /* Snap points shown while moving a section. */
 #snap-points.hidden {
   display: none;
@@ -656,6 +700,23 @@ body.customizing #empty {
   background: rgba(79, 140, 255, 0.25);
   transform: translate(-50%, -50%);
   pointer-events: none;
+}
+/* Alignment guides shown when a button's edge lines up with another button's. */
+.snap-guide {
+  position: fixed;
+  background: #f2a33a;
+  pointer-events: none;
+}
+.snap-guide.vertical {
+  width: 2px;
+  transform: translateX(-1px);
+}
+.snap-guide.horizontal {
+  height: 2px;
+  transform: translateY(-1px);
+}
+.snap-guide.hidden {
+  display: none;
 }
 .snap-dot.on {
   width: 22px;

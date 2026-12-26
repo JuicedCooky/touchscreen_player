@@ -115,9 +115,11 @@
       <div id="customize-preview"></div>
       <!-- Resize handles for the previewed areas; positioned by JS. -->
       <!-- Snap points shown while a section is being moved; filled by JS. -->
-      <div id="snap-points" class="hidden" aria-hidden="true"></div>
+      <div id="snap-points" class="hidden" aria-hidden="true">
+        <div id="guide-x" class="snap-guide vertical hidden"></div>
+        <div id="guide-y" class="snap-guide horizontal hidden"></div>
+      </div>
       <div id="resize-handles">
-        <div class="resize-handle hidden" data-handle="scale" role="slider" aria-label="Section size"></div>
         <div class="resize-handle width-handle hidden" data-handle="left" role="slider" aria-label="Section width (left edge)">&#8596;</div>
         <div class="resize-handle width-handle hidden" data-handle="right" role="slider" aria-label="Section width (right edge)">&#8596;</div>
         <div class="resize-handle height-handle hidden" data-handle="top" role="slider" aria-label="Section height (top edge)">&#8597;</div>
@@ -137,7 +139,7 @@
       <div class="customize-panel layout-panel" role="dialog" aria-labelledby="customize-heading">
         <div class="drag-grip" aria-hidden="true"></div>
         <h2 id="customize-heading">Customize layout</h2>
-        <p>Drag a section to move it. Tap a section to resize it, or a button to resize just that button.</p>
+        <p>Drag a section to move it; tap it to resize it. Tap a button to resize it, then drag it to move it.</p>
         <div class="customize-actions">
           <button id="customize-cancel" data-cancel>Cancel</button>
           <button id="customize-reset">Reset</button>
